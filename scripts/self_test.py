@@ -12,7 +12,10 @@
   4. 不同构建：偏移相同、Build ID 不同 → 不同组；
   5. 定位不全（无表 / 帧在区间外）→ unresolved 单列并给逐帧原因；
   6. 更正装载表（新修订）生效后，报告从 unresolved 移入正确组；
-  7. 单次 /api/groups 响应内分组、清单、计数自洽，重复查询状态指纹一致。
+  7. 单次 /api/groups 响应内分组、清单、计数自洽，重复查询状态指纹一致；
+  8. 混装核查：发布清单整批更换（校验失败继续用原清单）、不相容逐套证据、
+     证据不足、补表改判、只换清单的复查沿用上次的栈帧定位结果；
+  9. 并发：上报/改表/换清单与核查并行，每次核查基于同一快照、判定结构合法。
 
 每次运行使用唯一 ID 后缀；归组本身是内容寻址的（不同运行的同签名报告会
 按设计合并），因此本脚本的场景断言一律按本次 RUN 前缀过滤出自己的 5 份报告，
@@ -206,7 +209,9 @@ def main() -> int:
     status, spec = call("GET", "/openapi.json")
     check("OpenAPI 含全部核心路径",
           status == 200 and all(p in spec.get("paths", {}) for p in
-                                ["/api/reports", "/api/maps", "/api/groups", "/healthz"]),
+                                ["/api/reports", "/api/maps", "/api/groups",
+                                 "/api/manifest", "/api/compat-check/{process_start_id}",
+                                 "/healthz"]),
           f"status={status}")
 
     # ---------- 1. 提交初始装载表 ----------
@@ -458,6 +463,309 @@ def main() -> int:
     check("装载表历史包含 rev2、rev1（倒序）",
           status == 200 and revs == [2, 1], f"revs={revs}")
 
+    # ---------- 8. 混装核查（发布清单） ----------
+    section("8. 混装核查：清单整批更换 / 不相容证据 / 证据不足 / 补表改判 / 只换清单复查")
+
+    BUILD_X = "d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607"  # 不在任何清单里的构建
+    P_MIX = f"P-{RUN}-mix"     # 混装现场：同一进程两个不同构建的 app
+    P_FIX = f"P-{RUN}-fix"     # 补表改判
+    P_CONC = f"P-{RUN}-conc"   # 并发
+    K_MIX1 = f"K-{RUN}-mix1"
+    K_MIX2 = f"K-{RUN}-mix2"
+    K_FIX = f"K-{RUN}-fix"
+    SET1 = f"S1-{RUN}-appA"
+    SET2 = f"S2-{RUN}-appB"
+    SET3 = f"S3-{RUN}-onlyB"
+    SET4 = f"S4-{RUN}-onlyX"
+
+    def manifest_body(sets, note=None):
+        body = {"sets": [{"set_id": sid, "modules": mods} for sid, mods in sets]}
+        if note is not None:
+            body["note"] = note
+        return body
+
+    def current_manifest_round():
+        s, d = call("GET", "/api/manifest")
+        return d.get("current", {}).get("round_id") if s == 200 else None
+
+    M1 = manifest_body([
+        (SET1, {"app": BUILD_A, "libc.so.6": BUILD_LIBC}),
+        (SET2, {"app": BUILD_B, "libc.so.6": BUILD_LIBC}),
+    ], note=f"run {RUN} 首轮清单")
+
+    # 8.1 原清单基线；无清单时核查端点应 404
+    round0 = current_manifest_round()
+    check("读取原清单基线（全新库为 404，重复运行为上一轮）",
+          round0 is None or isinstance(round0, int), f"round0={round0}")
+    status, chk = call("GET", f"/api/compat-check/{P_BASE1}")
+    if round0 is None:
+        check("无清单时核查 → 404 manifest_not_found",
+              status == 404 and chk.get("error", {}).get("code") == "manifest_not_found",
+              f"status={status} body={chk}")
+    else:
+        check("已有清单时核查端点可用（沿用上一轮运行的清单）",
+              status == 200 and chk.get("verdict") in
+              ("compatible", "incompatible", "insufficient_evidence"),
+              f"status={status} verdict={chk.get('verdict')}")
+
+    # 8.2 校验失败继续用原清单
+    bad_names = {"sets": [
+        {"set_id": "bad-1", "modules": {"app": BUILD_A}},
+        {"set_id": "bad-2", "modules": {"app": BUILD_A, "libc.so.6": BUILD_LIBC}},
+    ]}
+    status, data = call("PUT", "/api/manifest", bad_names)
+    check("各套待查模块名不一致 → 422 validation_error",
+          status == 422 and data.get("error", {}).get("code") == "validation_error",
+          f"status={status} data={str(data)[:300]}")
+    check("校验失败继续用原清单（轮次不变）", current_manifest_round() == round0,
+          f"round={current_manifest_round()} vs {round0}")
+    dup_ids = {"sets": [
+        {"set_id": "dup", "modules": {"app": BUILD_A}},
+        {"set_id": "dup", "modules": {"app": BUILD_B}},
+    ]}
+    status, data = call("PUT", "/api/manifest", dup_ids)
+    check("套号重复 → 422 且轮次仍不变",
+          status == 422 and current_manifest_round() == round0,
+          f"status={status} round={current_manifest_round()}")
+
+    # 8.3 整批更换为 M1；同内容重放幂等
+    status, data = call("PUT", "/api/manifest", M1)
+    round1 = data.get("round_id")
+    check("整批更换清单 M1 → 201，新轮次生效且模块名批次正确",
+          status == 201 and data.get("status") == "accepted" and isinstance(round1, int)
+          and (round0 is None or round1 > round0)
+          and data.get("module_names") == ["app", "libc.so.6"],
+          f"status={status} data={data}")
+    status, data = call("PUT", "/api/manifest", M1)
+    check("同内容清单重放 → 200 duplicate 且不新增轮次",
+          status == 200 and data.get("status") == "duplicate" and data.get("round_id") == round1
+          and current_manifest_round() == round1,
+          f"status={status} data={data}")
+    status, cur = call("GET", "/api/manifest")
+    check("GET /api/manifest 当前轮次与套号正确",
+          status == 200 and cur["current"]["round_id"] == round1
+          and {s["set_id"] for s in cur["current"]["sets"]} == {SET1, SET2},
+          f"status={status} current={str(cur.get('current'))[:200]}")
+
+    # 8.4 混装现场：P_MIX 同一进程出现两个不同构建的 app → 不相容，逐套给出证据
+    MIX_APP1, MIX_APP2, MIX_LIBC = 0x600000000000, 0x600000100000, 0x7F3333330000
+    status, data = call("POST", "/api/maps", map_body(P_MIX, 1, [
+        module(BUILD_A, MIX_APP1, 0x4000, "app"),
+        module(BUILD_B, MIX_APP2, 0x4000, "app"),   # 同名 app、不同构建：混装现场
+        module(BUILD_LIBC, MIX_LIBC, 0x29000, "libc.so.6"),
+    ]))
+    check("P_MIX 装载表（两个不同构建的 app）接收", status == 201, f"status={status} data={data}")
+    for rid, app_base in ((K_MIX1, MIX_APP1), (K_MIX2, MIX_APP2)):
+        status, data = call("POST", "/api/reports",
+                            report_body(rid, P_MIX, [app_base + APP_OFF, MIX_LIBC + LIBC_OFF]))
+        check(f"报告 {rid} 接收", status == 201, f"status={status} data={data}")
+
+    status, chk = call("GET", f"/api/compat-check/{P_MIX}")
+    excl = {e["set_id"]: e for e in chk.get("evaluation", {}).get("excluded_sets", [])}
+    check("混装核查：P_MIX 判不相容（没有一套清单与所有已定位构建相符）",
+          status == 200 and chk.get("verdict") == "incompatible"
+          and chk.get("verdict_label") == "不相容"
+          and chk.get("evaluation", {}).get("compatible_sets") == [],
+          f"status={status} verdict={chk.get('verdict')} body={str(chk)[:300]}")
+    check("每套清单都给出能排除它的报告号和帧序号",
+          set(excl) == {SET1, SET2}
+          and any(ev["report_id"] == K_MIX2 and ev["frame_index"] == 0
+                  and ev["module_name"] == "app" and ev["observed_build_id"] == BUILD_B
+                  for ev in excl[SET1]["excluded_by"])
+          and any(ev["report_id"] == K_MIX1 and ev["frame_index"] == 0
+                  and ev["module_name"] == "app" and ev["observed_build_id"] == BUILD_A
+                  for ev in excl[SET2]["excluded_by"]),
+          f"excluded={str(excl)[:400]}")
+    mix_fp = chk.get("location", {}).get("fingerprint")
+    check("首次核查定位结果未命中缓存",
+          chk.get("location", {}).get("reused_from_cache") is False
+          and chk.get("snapshot", {}).get("manifest_round") == round1
+          and bool(mix_fp),
+          f"location={str(chk.get('location'))[:200]}")
+    status, chk2 = call("GET", f"/api/compat-check/{P_MIX}")
+    check("状态未变复查：沿用上次的栈帧定位结果（缓存命中、指纹一致、判定不变）",
+          status == 200 and chk2.get("location", {}).get("reused_from_cache") is True
+          and chk2.get("location", {}).get("fingerprint") == mix_fp
+          and chk2.get("verdict") == "incompatible",
+          f"reused={chk2.get('location', {}).get('reused_from_cache')}")
+
+    # 8.5 符合：P_BASE1 的 app=A/libc=C 与 S1 相符
+    status, chk = call("GET", f"/api/compat-check/{P_BASE1}")
+    base1_fp = chk.get("location", {}).get("fingerprint")
+    check("P_BASE1 符合清单 S1（证据完整）",
+          status == 200 and chk.get("verdict") == "compatible"
+          and chk.get("verdict_label") == "符合"
+          and chk.get("evaluation", {}).get("compatible_sets") == [SET1],
+          f"status={status} verdict={chk.get('verdict')} eval={str(chk.get('evaluation'))[:300]}")
+    check("P_BASE1 的 S2 被 R1 第 0 帧排除（证据含观测/期望 Build ID）",
+          any(ev["report_id"] == R1 and ev["frame_index"] == 0
+              and ev["observed_build_id"] == BUILD_A and ev["expected_build_id"] == BUILD_B
+              for e in chk.get("evaluation", {}).get("excluded_sets", []) if e["set_id"] == SET2
+              for ev in e["excluded_by"]),
+          f"excluded={str(chk.get('evaluation', {}).get('excluded_sets'))[:300]}")
+
+    # 8.6 证据不足：无装载表的进程
+    status, chk = call("GET", f"/api/compat-check/{P_UNKNOWN}")
+    check("无装载表进程 → 证据不足",
+          status == 200 and chk.get("verdict") == "insufficient_evidence"
+          and chk.get("verdict_label") == "证据不足",
+          f"status={status} verdict={chk.get('verdict')}")
+    check("证据不足明细：全部待查模块无已定位帧 + 帧无法确定模块名",
+          chk.get("evaluation", {}).get("modules_without_located_frames") == ["app", "libc.so.6"]
+          and any(f["report_id"] == R5 and f["frame_index"] == 0 and f["reason"] == "no_load_table"
+                  for f in chk.get("location", {}).get("undeterminable_frames", [])),
+          f"eval={str(chk.get('evaluation'))[:200]} undet={str(chk.get('location', {}).get('undeterminable_frames'))[:200]}")
+
+    # 8.7 补表改判：先无表（证据不足），补交装载表后符合
+    FIX_APP, FIX_LIBC = 0x700000000000, 0x7F4444440000
+    status, data = call("POST", "/api/reports",
+                        report_body(K_FIX, P_FIX, [FIX_APP + APP_OFF, FIX_LIBC + LIBC_OFF]))
+    check("P_FIX 报告接收（此时无装载表）", status == 201, f"status={status} data={data}")
+    status, chk = call("GET", f"/api/compat-check/{P_FIX}")
+    check("补表前：P_FIX 证据不足",
+          status == 200 and chk.get("verdict") == "insufficient_evidence",
+          f"status={status} verdict={chk.get('verdict')}")
+    status, data = call("POST", "/api/maps", map_body(P_FIX, 1, [
+        module(BUILD_A, FIX_APP, 0x4000, "app"),
+        module(BUILD_LIBC, FIX_LIBC, 0x29000, "libc.so.6"),
+    ]))
+    check("补交 P_FIX 装载表 rev1", status == 201, f"status={status} data={data}")
+    status, chk = call("GET", f"/api/compat-check/{P_FIX}")
+    check("补表改判：P_FIX 变为符合（指纹变化→重新定位，未用缓存）",
+          status == 200 and chk.get("verdict") == "compatible"
+          and chk.get("location", {}).get("reused_from_cache") is False
+          and chk.get("evaluation", {}).get("compatible_sets") == [SET1],
+          f"status={status} verdict={chk.get('verdict')} reused={chk.get('location', {}).get('reused_from_cache')}")
+
+    # 8.8 只换清单的复查：报告与装载表未动，复查沿用上次定位结果，按新清单改判
+    M2 = manifest_body([
+        (SET3, {"app": BUILD_B, "libc.so.6": BUILD_LIBC}),
+        (SET4, {"app": BUILD_X, "libc.so.6": BUILD_LIBC}),
+    ], note=f"run {RUN} 次轮：不再允许 app=A")
+    status, data = call("PUT", "/api/manifest", M2)
+    round2 = data.get("round_id")
+    check("整批更换为 M2（只允许 app=B/X）→ 新轮次",
+          status == 201 and isinstance(round2, int) and round2 > round1,
+          f"status={status} round2={round2}")
+    status, chk = call("GET", f"/api/compat-check/{P_BASE1}")
+    check("只换清单的复查：沿用上次的栈帧定位结果（缓存命中、指纹不变）",
+          status == 200 and chk.get("location", {}).get("reused_from_cache") is True
+          and chk.get("location", {}).get("fingerprint") == base1_fp,
+          f"reused={chk.get('location', {}).get('reused_from_cache')} fp={chk.get('location', {}).get('fingerprint')}")
+    check("只换清单的复查：按新清单改判不相容，每套证据仍指向 R1 第 0 帧",
+          chk.get("verdict") == "incompatible"
+          and chk.get("snapshot", {}).get("manifest_round") == round2
+          and len(chk.get("evaluation", {}).get("excluded_sets", [])) == 2
+          and all(any(ev["report_id"] == R1 and ev["frame_index"] == 0 for ev in e["excluded_by"])
+                  for e in chk.get("evaluation", {}).get("excluded_sets", [])),
+          f"verdict={chk.get('verdict')} excluded={str(chk.get('evaluation', {}).get('excluded_sets'))[:300]}")
+
+    # 8.9 换回与 M1 相同内容的清单（新轮次）→ P_BASE1 恢复符合
+    M3 = manifest_body([
+        (SET1, {"app": BUILD_A, "libc.so.6": BUILD_LIBC}),
+        (SET2, {"app": BUILD_B, "libc.so.6": BUILD_LIBC}),
+    ], note=f"run {RUN} 恢复首轮清单内容")
+    status, data = call("PUT", "/api/manifest", M3)
+    round3 = data.get("round_id")
+    check("换回首轮清单内容 → 新轮次（历史轮次保留）",
+          status == 201 and isinstance(round3, int) and round3 > round2,
+          f"status={status} round3={round3}")
+    status, chk = call("GET", f"/api/compat-check/{P_BASE1}")
+    check("恢复清单后 P_BASE1 再次符合（仍命中缓存）",
+          status == 200 and chk.get("verdict") == "compatible"
+          and chk.get("location", {}).get("reused_from_cache") is True
+          and chk.get("snapshot", {}).get("manifest_round") == round3,
+          f"verdict={chk.get('verdict')}")
+    status, hist = call("GET", "/api/manifest?history=true")
+    hist_rounds = [h["round_id"] for h in hist.get("history", [])]
+    check("清单历史含本轮全部轮次（倒序，含 M1/M2/M3）",
+          status == 200 and all(r in hist_rounds for r in (round1, round2, round3))
+          and hist_rounds == sorted(hist_rounds, reverse=True),
+          f"rounds={hist_rounds}")
+
+    # ---------- 9. 并发：上报/改表/换清单与核查并行 ----------
+    section("9. 并发：上报、改表、换清单与核查并行，每次核查基于同一快照")
+    import threading
+
+    CONC_APP, CONC_LIBC = 0x710000000000, 0x7F5555550000
+    CONC_SET_A, CONC_SET_B = f"CONC-A-{RUN}", f"CONC-B-{RUN}"
+    call("POST", "/api/maps", map_body(P_CONC, 1, [
+        module(BUILD_A, CONC_APP, 0x4000, "app"),
+        module(BUILD_LIBC, CONC_LIBC, 0x29000, "libc.so.6"),
+    ]))
+    call("POST", "/api/reports",
+         report_body(f"K-{RUN}-conc-0", P_CONC, [CONC_APP + APP_OFF, CONC_LIBC + LIBC_OFF]))
+
+    conc_errors: List[str] = []
+    conc_verdicts: List[str] = []
+
+    def conc_reports():
+        for i in range(1, 6):
+            s, d = call("POST", "/api/reports",
+                        report_body(f"K-{RUN}-conc-{i}", P_CONC,
+                                    [CONC_APP + APP_OFF + i, CONC_LIBC + LIBC_OFF]))
+            if s != 201:
+                conc_errors.append(f"report{i}: HTTP {s} {str(d)[:120]}")
+
+    def conc_maps():
+        for rev in range(2, 7):
+            s, d = call("POST", "/api/maps", map_body(P_CONC, rev, [
+                module(BUILD_A, CONC_APP, 0x4000 + rev * 0x100, "app"),
+                module(BUILD_LIBC, CONC_LIBC, 0x29000, "libc.so.6"),
+            ]))
+            if s != 201:
+                conc_errors.append(f"map rev{rev}: HTTP {s} {str(d)[:120]}")
+
+    def conc_manifest():
+        for i in range(4):
+            s, d = call("PUT", "/api/manifest", manifest_body([
+                (CONC_SET_A, {"app": BUILD_A, "libc.so.6": BUILD_LIBC}),
+                (CONC_SET_B, {"app": BUILD_B, "libc.so.6": BUILD_LIBC}),
+            ], note=f"conc {RUN} {i}"))
+            if s != 201:
+                conc_errors.append(f"manifest{i}: HTTP {s} {str(d)[:120]}")
+
+    def conc_checks():
+        for _ in range(8):
+            s, d = call("GET", f"/api/compat-check/{P_CONC}")
+            if s != 200:
+                conc_errors.append(f"check: HTTP {s} {str(d)[:120]}")
+                continue
+            verdict = d.get("verdict")
+            evaluation = d.get("evaluation", {})
+            snapshot = d.get("snapshot", {})
+            if verdict not in ("compatible", "incompatible", "insufficient_evidence"):
+                conc_errors.append(f"非法判定: {verdict}")
+            if not isinstance(snapshot.get("manifest_round"), int) \
+                    or not isinstance(snapshot.get("reports_total"), int):
+                conc_errors.append(f"snapshot 结构异常: {snapshot}")
+            # 判定与证据自洽：不相容 ⟺ 没有相容套；不相容时每套都有排除证据
+            if (verdict == "incompatible") != (evaluation.get("compatible_sets") == []):
+                conc_errors.append(f"判定与相容套不一致: {verdict} {evaluation.get('compatible_sets')}")
+            if verdict == "incompatible" and not all(
+                    e.get("excluded_by") for e in evaluation.get("excluded_sets", [])):
+                conc_errors.append("不相容但存在无证据的被排除套")
+            conc_verdicts.append(str(verdict))
+
+    threads = [threading.Thread(target=f)
+               for f in (conc_reports, conc_maps, conc_manifest, conc_checks, conc_checks)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    check("并行期间无任何 5xx/异常/结构非法响应", not conc_errors,
+          "; ".join(conc_errors[:5]))
+    check("两个核查线程共完成 16 次合法判定",
+          len(conc_verdicts) == 16, f"got {len(conc_verdicts)}: {conc_verdicts}")
+
+    status, chk = call("GET", f"/api/compat-check/{P_CONC}")
+    check("并发落定后 P_CONC 符合（app=A 与末轮清单 CONC-A 相符，证据完整）",
+          status == 200 and chk.get("verdict") == "compatible"
+          and chk.get("evaluation", {}).get("compatible_sets") == [CONC_SET_A]
+          and chk.get("snapshot", {}).get("reports_total") == 6
+          and chk.get("snapshot", {}).get("map_revision") == 6,
+          f"verdict={chk.get('verdict')} snapshot={chk.get('snapshot')}")
+
     # ---------- 汇总 ----------
     total = len(checks)
     passed = sum(1 for _, ok, _ in checks if ok)
@@ -470,7 +778,7 @@ def main() -> int:
                 print(f"  - {name} {('-- ' + detail) if detail else ''}")
         print("SELF-TEST RESULT: FAIL")
         return 1
-    print("SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 等全部断言通过）")
+    print("SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 / 混装核查 / 补表改判 / 只换清单复查 / 并发 等全部断言通过）")
     return 0
 
 

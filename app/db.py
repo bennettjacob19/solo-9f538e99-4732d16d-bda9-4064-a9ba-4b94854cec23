@@ -4,8 +4,10 @@
 - 每份报告一行，``report_id`` 为主键；内容指纹用于“同号同内容只计一次 / 内容冲突退回”。
 - 每张装载表按 ``(process_start_id, revision)`` 唯一存储全部历史版本；
   当前生效表 = 同进程 ``revision`` 最大的一行，迟到的低修订号在 API 层被拒绝。
-- 每个请求使用独立连接；查询分组时在同一个显式只读事务内读取
-  报告与当前表，配合 SQLite WAL 的快照隔离，保证分组/清单/计数同源。
+- 发布清单按 ``round_id`` 自增逐轮追加；当前生效清单 = 最大轮次；
+  提交内容校验失败时不写入任何行，原清单继续生效。
+- 每个请求使用独立连接；查询分组/混装核查时在同一个显式只读事务内读取
+  报告、当前表与当前清单，配合 SQLite WAL 的快照隔离，保证结果同源。
 """
 from __future__ import annotations
 
@@ -39,6 +41,16 @@ CREATE TABLE IF NOT EXISTS map_versions (
 
 CREATE INDEX IF NOT EXISTS idx_map_versions_proc_rev
     ON map_versions (process_start_id, revision DESC);
+
+-- 发布清单：每次“整批更换”追加一轮（校验失败不写入，原清单继续生效），
+-- 当前生效清单 = round_id 最大的一轮；历史轮次全部保留可溯。
+CREATE TABLE IF NOT EXISTS manifest_rounds (
+    round_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    sets_json     TEXT NOT NULL,
+    note          TEXT,
+    payload_hash  TEXT NOT NULL,
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
 """
 
 

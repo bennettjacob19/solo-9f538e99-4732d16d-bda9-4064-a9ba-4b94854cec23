@@ -63,4 +63,54 @@ post -s -o /tmp/stale.json -w '旧表提交 HTTP %{http_code}\n' -X POST "$BASE/
     {"name":"app","build_id":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","base":"0x400000000000","start":"0x400000000000","end":"0x400000004000"}]}'
 cat /tmp/stale.json | j
 
+say "7. 混装核查：整批更换本轮发布清单（两套，同一批待查模块名）"
+post -X PUT "$BASE/api/manifest" -d '{
+  "sets":[
+    {"set_id":"release-2026w49-a","modules":{"app":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}},
+    {"set_id":"release-2026w49-b","modules":{"app":"b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}}],
+  "note":"2026-W49 发布窗口"}' | j
+echo "── 校验失败演示：两套模块名不一致 → 422，原清单继续生效"
+post -s -o /tmp/badmanifest.json -w '非法清单 HTTP %{http_code}\n' -X PUT "$BASE/api/manifest" -d '{
+  "sets":[
+    {"set_id":"x1","modules":{"app":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4"}},
+    {"set_id":"x2","modules":{"app":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}}]}'
+cat /tmp/badmanifest.json | j
+curl -sS "$BASE/api/manifest" | j
+
+say "8. 核查 demo-p-base1（app=构建A）→ 符合 release-2026w49-a"
+curl -sS "$BASE/api/compat-check/demo-p-base1" | j
+
+say "9. 混装现场：demo-p-mix 同一进程装载两个不同构建的 app → 不相容，逐套给出报告号+帧序号"
+post -X POST "$BASE/api/maps" -d '{
+  "process_start_id":"demo-p-mix","revision":1,"modules":[
+    {"name":"app","build_id":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","base":"0x600000000000","start":"0x600000000000","end":"0x600000004000"},
+    {"name":"app","build_id":"b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","base":"0x600000100000","start":"0x600000100000","end":"0x600000104000"},
+    {"name":"libc.so.6","build_id":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6","base":"0x7f3333330000","start":"0x7f3333330000","end":"0x7f3333359000"}]}' | j
+post -X POST "$BASE/api/reports" -d '{"report_id":"demo-r6","process_start_id":"demo-p-mix","frames":["0x600000000123","0x7f3333331234"]}' | j
+post -X POST "$BASE/api/reports" -d '{"report_id":"demo-r7","process_start_id":"demo-p-mix","frames":["0x600000100123","0x7f3333331234"]}' | j
+curl -sS "$BASE/api/compat-check/demo-p-mix" | j
+
+say "10. 补表改判：demo-p-fix 先无装载表（证据不足），补交后符合"
+post -X POST "$BASE/api/reports" -d '{"report_id":"demo-r8","process_start_id":"demo-p-fix","frames":["0x700000000123","0x7f4444441234"]}' | j
+curl -sS "$BASE/api/compat-check/demo-p-fix" | j
+post -X POST "$BASE/api/maps" -d '{
+  "process_start_id":"demo-p-fix","revision":1,"modules":[
+    {"name":"app","build_id":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","base":"0x700000000000","start":"0x700000000000","end":"0x700000004000"},
+    {"name":"libc.so.6","build_id":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6","base":"0x7f4444440000","start":"0x7f4444440000","end":"0x7f4444469000"}]}' | j
+curl -sS "$BASE/api/compat-check/demo-p-fix" | j
+
+say "11. 只换清单的复查：报告/装载表未动，复查沿用上次定位结果（reused_from_cache=true），按新清单改判"
+post -X PUT "$BASE/api/manifest" -d '{
+  "sets":[
+    {"set_id":"release-2026w50-b","modules":{"app":"b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}},
+    {"set_id":"release-2026w50-x","modules":{"app":"d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f607","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}}],
+  "note":"2026-W50：不再允许 app 构建 A"}' | j
+curl -sS "$BASE/api/compat-check/demo-p-base1" | j
+echo "── 恢复首轮清单，便于重复演示"
+post -X PUT "$BASE/api/manifest" -d '{
+  "sets":[
+    {"set_id":"release-2026w49-a","modules":{"app":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}},
+    {"set_id":"release-2026w49-b","modules":{"app":"b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","libc.so.6":"c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6"}}],
+  "note":"恢复 2026-W49 清单"}' | j
+
 say "完成。完整断言版自测: python3 scripts/self_test.py $BASE"

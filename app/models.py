@@ -1,11 +1,11 @@
 """HTTP 请求/响应的数据模型。"""
 from __future__ import annotations
 
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .addressing import parse_address, parse_frames
+from .addressing import normalize_build_id, parse_address, parse_frames
 
 # 地址允许 JSON 整数，或带/不带 0x 的字符串（字符串按十六进制还是十进制由 0x 前缀决定）。
 AddressInput = Union[int, str]
@@ -115,3 +115,73 @@ class MapCreate(BaseModel):
 
     def normalized_modules(self) -> List[dict]:
         return [m.normalized() for m in self.modules]
+
+
+class ManifestSetIn(BaseModel):
+    """一套发布清单：同一批待查模块名 → 各自允许的 GNU Build ID。"""
+
+    set_id: str = Field(..., min_length=1, max_length=200, description="清单套号（一次发布的标识）")
+    modules: Dict[str, str] = Field(
+        ...,
+        min_length=1,
+        max_length=256,
+        description="待查模块名 -> 该套清单允许的 GNU Build ID",
+    )
+
+    @field_validator("set_id")
+    @classmethod
+    def _strip_set_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("清单套号不能为空")
+        return value
+
+    @field_validator("modules")
+    @classmethod
+    def _normalize_modules(cls, value: Dict[str, str]) -> Dict[str, str]:
+        normalized: Dict[str, str] = {}
+        for name, build_id in value.items():
+            module_name = name.strip()
+            if not module_name:
+                raise ValueError("待查模块名不能为空")
+            if len(module_name) > 300:
+                raise ValueError(f"待查模块名过长（>300 字符）: {module_name[:32]}…")
+            # normalize_build_id 会拒绝空值/非字符串并统一小写
+            normalized[module_name] = normalize_build_id(build_id)
+        return normalized
+
+
+class ManifestReplace(BaseModel):
+    """整批更换本轮允许的发布清单。
+
+    硬性校验（任一失败 → 422，不写入任何内容，原清单继续生效）：
+    - 至少一套清单，套号不得重复；
+    - 各套清单必须使用**同一批待查模块名**（题面要求）。
+    """
+
+    sets: List[ManifestSetIn] = Field(..., min_length=1, max_length=64, description="本轮允许的各套发布清单")
+    note: Optional[str] = Field(None, max_length=500, description="备注（如发布窗口），可选")
+
+    @model_validator(mode="after")
+    def _check_sets(self) -> "ManifestReplace":
+        seen: set[str] = set()
+        for s in self.sets:
+            if s.set_id in seen:
+                raise ValueError(f"清单套号重复: {s.set_id}")
+            seen.add(s.set_id)
+        base_names = set(self.sets[0].modules.keys())
+        base_set = self.sets[0].set_id
+        for s in self.sets[1:]:
+            if set(s.modules.keys()) != base_names:
+                missing = sorted(base_names - set(s.modules.keys()))
+                extra = sorted(set(s.modules.keys()) - base_names)
+                raise ValueError(
+                    f"各套清单必须使用同一批待查模块名：套 {s.set_id} 与套 {base_set} 不一致"
+                    f"（缺少 {missing}，多出 {extra}）"
+                )
+        if self.note is not None:
+            self.note = self.note.strip() or None
+        return self
+
+    def normalized_sets(self) -> List[dict]:
+        return [{"set_id": s.set_id, "modules": dict(s.modules)} for s in self.sets]

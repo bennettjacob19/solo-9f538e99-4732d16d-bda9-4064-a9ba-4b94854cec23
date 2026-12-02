@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Iterable, List, Sequence
+from typing import Any, Iterable, List, Optional, Sequence
 
 # Linux 64 位用户态/内核态地址按 64 位无符号整数接收。
 MAX_ADDR = (1 << 64) - 1
@@ -111,3 +111,19 @@ def map_payload_hash(process_start_id: str, revision: int, modules: Iterable[dic
             }
         )
     )
+
+
+def manifest_payload_hash(sets: Iterable[dict], note: Optional[str] = None) -> str:
+    """发布清单内容指纹：各套 {套号, {待查模块名: Build ID}} + 备注。
+
+    套与模块均排序后哈希，因此同样的内容以不同顺序提交也视为同一清单
+    （幂等 duplicate），不会因为键序差异误增轮次。
+    """
+    normalized = sorted(
+        (
+            str(s["set_id"]),
+            tuple(sorted((name, normalize_build_id(bid)) for name, bid in s["modules"].items())),
+        )
+        for s in sets
+    )
+    return sha256_hex(canonical_json({"sets": normalized, "note": note or ""}))
