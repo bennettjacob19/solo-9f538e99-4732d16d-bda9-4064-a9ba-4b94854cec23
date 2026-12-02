@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# 本地运行产生的 SQLite 数据
+/data/
+*.db
+*.db-wal
+*.db-shm
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
